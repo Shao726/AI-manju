@@ -8,6 +8,7 @@ import zipfile
 
 from sqlmodel import Session, select
 
+from storybored.export.archive import import_archive
 from storybored.models import Character, ShotCharacter, Take
 
 # -- helpers ------------------------------------------------------------------
@@ -210,6 +211,43 @@ def test_import_merge_roundtrip(client, app, settings):
             select(ShotCharacter).where(ShotCharacter.shot_id == new_shot["id"])
         ).all()
         assert [link.character_id for link in links] == [character["id"]]
+
+
+def test_r2v_reference_files_round_trip(client, app, settings):
+    _, project, _, shot, _, video_take = build_project(client, app, settings)
+    rel = f"media/{project['id']}/{shot['id']}/r2v_refs/batch/ref_00.png"
+    ref_path = settings.data_path / rel
+    ref_path.parent.mkdir(parents=True, exist_ok=True)
+    ref_path.write_bytes(b"reference-image")
+    params = {
+        "reference_files": [
+            {"path": rel, "file_name": "character.png", "width": 320, "height": 480}
+        ],
+        "prompt": "Use <Picture 1> as the character reference.",
+    }
+    with Session(app.state.engine, expire_on_commit=False) as session:
+        take = session.get(Take, video_take.id)
+        take.params_json = json.dumps(params)
+        session.add(take)
+        session.commit()
+
+    data = export_bytes(client, settings, project["id"])
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        assert rel in zf.namelist()
+
+    with zipfile.ZipFile(io.BytesIO(data)) as zf, Session(
+        app.state.engine, expire_on_commit=False
+    ) as session:
+        result = import_archive(session, settings, zf, "merge")
+        session.commit()
+        new_id = result.project.id
+    new_shot = client.get(f"/api/projects/{new_id}").json()["scenes"][0]["shots"][0]
+    new_video = next(t for t in new_shot["takes"] if t["kind"] == "video")
+    new_params = json.loads(new_video["params_json"])
+    new_ref = new_params["reference_files"][0]["path"]
+    assert new_ref != rel
+    assert (settings.data_path / new_ref).read_bytes() == b"reference-image"
+    assert new_params["reference_files"][0]["file_name"] == "character.png"
 
 
 def test_import_merge_creates_missing_characters(client, app, settings):

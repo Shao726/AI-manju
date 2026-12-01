@@ -48,9 +48,16 @@ def _reference_nodes(
     graph: dict,
     uploaded: list[dict],
 ) -> None:
-    director = graph.get("5")
-    if director is None or director.get("class_type") != "MiniMaxH3ReferenceToVideo":
-        raise RuntimeError("r2v workflow is missing MiniMaxH3ReferenceToVideo at node 5")
+    directors = [
+        node
+        for node in graph.values()
+        if node.get("class_type") == "MiniMaxH3ReferenceToVideo"
+    ]
+    if len(directors) != 1:
+        raise RuntimeError(
+            "r2v workflow must contain exactly one MiniMaxH3ReferenceToVideo node"
+        )
+    director = directors[0]
     inputs = director.setdefault("inputs", {})
     for key in [k for k in inputs if k.startswith("ref_images.")]:
         inputs.pop(key, None)
@@ -58,8 +65,10 @@ def _reference_nodes(
         raise RuntimeError("r2v job has no reference images")
     if len(uploaded) > MAX_REFERENCE_IMAGES:
         raise RuntimeError(f"too many reference images (max {MAX_REFERENCE_IMAGES})")
+    numeric_ids = [int(node_id) for node_id in graph if str(node_id).isdecimal()]
+    next_node_id = max(20, max(numeric_ids, default=19) + 1)
     for index, ref in enumerate(uploaded):
-        node_id = str(20 + index)
+        node_id = str(next_node_id + index)
         graph[node_id] = {
             "class_type": "LoadImage",
             "inputs": {"image": ref["image"]},

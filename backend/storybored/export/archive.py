@@ -162,6 +162,18 @@ def _bundle_files(settings: Settings, manifest: dict) -> list[tuple[Path, str]]:
                     src = (data / rel).resolve()
                     if src.is_relative_to(data) and src.is_file():
                         out.append((src, rel))
+                try:
+                    params = json.loads(take.get("params_json") or "{}")
+                except (TypeError, ValueError):
+                    params = {}
+                for ref in params.get("reference_files", []) if isinstance(params, dict) else []:
+                    rel = ref.get("path") if isinstance(ref, dict) else None
+                    if not rel or rel in seen:
+                        continue
+                    seen.add(rel)
+                    src = (data / rel).resolve()
+                    if src.is_relative_to(data) and src.is_file():
+                        out.append((src, rel))
 
     export_dir = settings.exports_path / str(project_id)
     if export_dir.is_dir():
@@ -480,6 +492,33 @@ def _import_archive(
             )
             _extract_member(zf, old_rel, dest)
             setattr(take, attr, str(dest.relative_to(settings.data_path)))
+        try:
+            params = json.loads(take.params_json or "{}")
+        except (TypeError, ValueError):
+            params = {}
+        if isinstance(params, dict) and isinstance(params.get("reference_files"), list):
+            imported_refs = []
+            for index, ref in enumerate(params["reference_files"]):
+                old_rel = ref.get("path") if isinstance(ref, dict) else None
+                if not old_rel or old_rel not in members:
+                    result.warnings.append(
+                        f"R2V reference image '{old_rel or 'unknown'}' is missing from the archive"
+                    )
+                    continue
+                dest = _safe_dest(
+                    settings.media_path,
+                    str(project.id),
+                    str(shot.id),
+                    "r2v_refs",
+                    f"take_{take.id}",
+                    Path(old_rel).name or f"ref_{index:02d}.png",
+                )
+                _extract_member(zf, old_rel, dest)
+                imported_ref = dict(ref)
+                imported_ref["path"] = str(dest.relative_to(settings.data_path)).replace("\\", "/")
+                imported_refs.append(imported_ref)
+            params["reference_files"] = imported_refs
+            take.params_json = json.dumps(params)
         session.add(take)
 
     # patch the shots' pick pointers onto the new take ids

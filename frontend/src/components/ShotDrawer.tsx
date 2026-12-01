@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
+  ChevronDown,
+  ChevronUp,
   Check,
   CheckCircle2,
   Image as ImageIcon,
@@ -12,9 +14,10 @@ import {
   Sparkles,
   Star,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
-import { apiDelete, apiGet, apiPatch, apiPost, mediaUrl } from "../lib/api";
+import { apiDelete, apiGet, apiPatch, apiPost, apiPostForm, mediaUrl } from "../lib/api";
 import { healthOk, loraFamilyLabel } from "../lib/types";
 import type {
   BoardProject,
@@ -333,13 +336,17 @@ export function ShotDrawer({
 }) {
   const qc = useQueryClient();
   const { toast } = useToast();
-  const [tab, setTab] = useState<"stills" | "video">("stills");
+  const [tab, setTab] = useState<"stills" | "video" | "r2v">("stills");
   const [nTakes, setNTakes] = useState(2);
   const [imageWf, setImageWf] = useState<string>("");
   const [videoWf, setVideoWf] = useState<string>("");
   const [paramValues, setParamValues] = useState<Record<string, string>>({});
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [saved, setSaved] = useState(true);
+  const [r2vImages, setR2vImages] = useState<File[]>([]);
+  const [r2vPrompt, setR2vPrompt] = useState("");
+  const [r2vDuration, setR2vDuration] = useState("5");
+  const [r2vImageSize, setR2vImageSize] = useState<"match" | "max">("match");
 
   // Locate the shot + its label on the board.
   const located = useMemo(() => {
@@ -371,6 +378,7 @@ export function ShotDrawer({
     queryKey: ["jobs"],
     queryFn: () => apiGet<Job[]>("/api/jobs"),
     retry: 1,
+    refetchInterval: 5_000,
   });
 
   const { data: roster } = useQuery<Character[]>({
@@ -415,6 +423,9 @@ export function ShotDrawer({
       setForm(shotRef.current ? formFromShot(shotRef.current) : null);
       setSaved(true);
       setTab("stills");
+      setR2vImages([]);
+      setR2vPrompt("");
+      setR2vDuration(String(Math.max(5, shotRef.current?.duration_s ?? 5)));
       setLightboxIdx(null);
     } else if (!formRef.current && shotRef.current) {
       setForm(formFromShot(shotRef.current));
@@ -571,6 +582,22 @@ export function ShotDrawer({
     onError: (e: Error) => toast(e.message, "error"),
   });
 
+  const renderR2v = useMutation({
+    mutationFn: () => {
+      const data = new FormData();
+      r2vImages.forEach((file) => data.append("reference_images", file));
+      data.append("prompt", r2vPrompt || form?.motion_prompt || form?.description || "");
+      data.append("duration_s", r2vDuration);
+      data.append("ref_image_size", r2vImageSize);
+      return apiPostForm<{ job_id: number }>(`/api/shots/${shotId}/render-r2v`, data);
+    },
+    onSuccess: (result) => {
+      toast(`Reference-to-video job #${result.job_id} queued.`, "success");
+      invalidateAll();
+    },
+    onError: (e: Error) => toast(e.message, "error"),
+  });
+
   const deleteShot = useMutation({
     mutationFn: () => apiDelete(`/api/shots/${shotId}`),
     onSuccess: () => {
@@ -608,6 +635,16 @@ export function ShotDrawer({
   const pickedDone =
     !!pickedTake && pickedTake.kind === "image" && pickedTake.status === "done";
   const videoInFlight = !!activeVideoJob(jobs, shotId) || vTake?.status === "pending";
+  const r2vWorkflow = videoWorkflows.find((w) => w.id === "minimax-h3-r2v");
+  const moveR2vImage = (index: number, offset: -1 | 1) => {
+    setR2vImages((current) => {
+      const target = index + offset;
+      if (target < 0 || target >= current.length) return current;
+      const next = [...current];
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
+    });
+  };
   const canRenderVideo = isApproved && pickedDone;
   const renderHint = !isApproved
     ? "Approve this shot first — the video renders from the approved still."
@@ -747,7 +784,7 @@ export function ShotDrawer({
 
             {/* tabs */}
             <div className="mt-6 flex gap-1 border-b border-line">
-              {(["stills", "video"] as const).map((t) => (
+              {(["stills", "video", "r2v"] as const).map((t) => (
                 <button
                   key={t}
                   onClick={() => setTab(t)}
@@ -757,7 +794,7 @@ export function ShotDrawer({
                       : "border-transparent text-fog hover:text-mist"
                   }`}
                 >
-                  {t}
+                  {t === "r2v" ? "Reference to video" : t}
                 </button>
               ))}
             </div>
@@ -1021,6 +1058,96 @@ export function ShotDrawer({
                     {vTake.error ?? "The video render failed."}
                   </p>
                 )}
+              </div>
+            )}
+
+            {tab === "r2v" && (
+              <div className="space-y-4 pt-4">
+                <p className="text-xs leading-relaxed text-fog">
+                  Generate a clip from reference images. Their order maps to <code>&lt;Picture N&gt;</code> in the prompt.
+                </p>
+                <Field label="Reference images" hint="PNG, JPEG or WebP; 1–9 images, up to 20 MB each.">
+                  <Input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    multiple
+                    onChange={(event) => {
+                      const files = Array.from(event.currentTarget.files ?? []);
+                      event.currentTarget.value = "";
+                      if (files.some((file) => !["image/png", "image/jpeg", "image/webp"].includes(file.type))) {
+                        toast("Use PNG, JPEG or WebP reference images.", "error");
+                        return;
+                      }
+                      if (files.some((file) => file.size > 20 * 1024 * 1024)) {
+                        toast("Each reference image must be 20 MB or smaller.", "error");
+                        return;
+                      }
+                      setR2vImages((current) => {
+                        const next = [...current, ...files];
+                        if (next.length > 9) {
+                          toast("R2V supports at most 9 reference images.", "error");
+                          return current;
+                        }
+                        return next;
+                      });
+                    }}
+                    disabled={r2vImages.length >= 9 || videoInFlight}
+                  />
+                  {r2vImages.length > 0 && (
+                    <ol className="mt-2 space-y-1">
+                      {r2vImages.map((file, index) => (
+                        <li key={`${file.name}-${file.lastModified}-${index}`} className="flex items-center gap-2 text-xs text-mist">
+                          <span className="text-fog">{index + 1}.</span>
+                          <span className="min-w-0 flex-1 truncate">{file.name}</span>
+                          <button type="button" disabled={index === 0} className="text-fog hover:text-paper disabled:opacity-30" aria-label={`Move ${file.name} up`} onClick={() => moveR2vImage(index, -1)}>
+                            <ChevronUp size={13} />
+                          </button>
+                          <button type="button" disabled={index === r2vImages.length - 1} className="text-fog hover:text-paper disabled:opacity-30" aria-label={`Move ${file.name} down`} onClick={() => moveR2vImage(index, 1)}>
+                            <ChevronDown size={13} />
+                          </button>
+                          <button type="button" className="text-fog hover:text-status-failed" aria-label={`Remove ${file.name}`} onClick={() => setR2vImages((current) => current.filter((_, i) => i !== index))}>
+                            <X size={13} />
+                          </button>
+                        </li>
+                      ))}
+                    </ol>
+                  )}
+                </Field>
+                <Field label="Prompt" hint="Refer to images as <Picture 1>, <Picture 2>, and so on.">
+                  <textarea
+                    className="w-full rounded-md border border-line bg-ink-900 px-3 py-2 text-sm text-paper placeholder:text-fog/60 focus:border-amber-450/50 focus:outline-none"
+                    rows={4}
+                    value={r2vPrompt || form.motion_prompt || form.description}
+                    onChange={(event) => setR2vPrompt(event.target.value)}
+                    placeholder="Describe the subject action, camera movement and sound…"
+                  />
+                </Field>
+                <div className="grid grid-cols-2 gap-3">
+                  <Field label="Duration (seconds)">
+                    <Input type="number" min={5} max={20} step={0.5} value={r2vDuration} onChange={(event) => setR2vDuration(event.target.value)} />
+                  </Field>
+                  <Field label="Reference sizing">
+                    <Select value={r2vImageSize} onChange={(event) => setR2vImageSize(event.target.value as "match" | "max")}>
+                      <option value="match">Match output</option>
+                      <option value="max">Maximum detail</option>
+                    </Select>
+                  </Field>
+                </div>
+                {r2vWorkflow?.available === false && (
+                  <p className="rounded-md border border-status-failed/30 bg-status-failed/10 p-3 text-xs text-status-failed">
+                    R2V is unavailable: {r2vWorkflow.missing_models?.join(", ") || r2vWorkflow.error || "check the model server and workflow nodes"}
+                  </p>
+                )}
+                {!r2vWorkflow && (
+                  <p className="rounded-md border border-line p-3 text-xs text-fog">The MiniMax H3 R2V workflow is not installed in this project.</p>
+                )}
+                <Button variant="primary" className="w-full" onClick={() => renderR2v.mutate()} busy={renderR2v.isPending}
+                  disabled={r2vImages.length === 0 || videoInFlight || !r2vWorkflow || r2vWorkflow.available === false || Number(r2vDuration) < 5 || Number(r2vDuration) > 20}>
+                  <Upload size={14} /> {videoInFlight ? "Rendering…" : "Generate from references"}
+                </Button>
+                {videoInFlight && <div className="flex items-center justify-center gap-2 rounded-md border border-line p-4 text-sm text-fog"><Spinner size={14} /> R2V task queued or running…</div>}
+                {vTake && vTake.status === "done" && vUrl && <video src={vUrl} controls className="w-full rounded-lg border border-line" />}
+                {vTake && vTake.status === "failed" && <p className="rounded-md border border-status-failed/30 bg-status-failed/10 p-3 text-xs text-status-failed">{vTake.error ?? "The video render failed."}</p>}
               </div>
             )}
           </div>

@@ -167,10 +167,10 @@ def test_r2v_happy_path(client, app, settings, fake_r2v_client):
     assert graph["5"]["inputs"]["width"] == 480
     assert graph["5"]["inputs"]["height"] == 864
     assert graph["5"]["inputs"]["length"] == 124
-    assert graph["5"]["inputs"]["ref_images.ref_image_0"] == ["20", 0]
-    assert graph["5"]["inputs"]["ref_images.ref_image_1"] == ["21", 0]
-    assert graph["20"]["class_type"] == "LoadImage"
+    assert graph["5"]["inputs"]["ref_images.ref_image_0"] == ["21", 0]
+    assert graph["5"]["inputs"]["ref_images.ref_image_1"] == ["22", 0]
     assert graph["21"]["class_type"] == "LoadImage"
+    assert graph["22"]["class_type"] == "LoadImage"
     assert graph["14"]["inputs"]["filename_prefix"] == f"storybored/take_{take['id']}"
     assert fake_r2v_client.downloaded == ("r2v.mp4", "storybored", "output")
 
@@ -179,6 +179,25 @@ def test_r2v_happy_path(client, app, settings, fake_r2v_client):
     params = json.loads(take["params_json"])
     assert len(params["comfy_references"]) == 2
     assert json.loads(job["result_json"])["reference_count"] == 2
+
+
+def test_reference_nodes_find_director_and_avoid_existing_ids():
+    graph = {
+        "42": {
+            "class_type": "MiniMaxH3ReferenceToVideo",
+            "inputs": {"ref_images.ref_image_0": ["20", 0]},
+        },
+        "20": {"class_type": "LoadImage", "inputs": {"image": "keep.png"}},
+        "100": {"class_type": "SomeOtherNode", "inputs": {}},
+    }
+
+    r2v_mod._reference_nodes(graph, [{"image": "one.png"}, {"image": "two.png"}])
+
+    assert graph["20"]["inputs"]["image"] == "keep.png"
+    assert graph["42"]["inputs"]["ref_images.ref_image_0"] == ["101", 0]
+    assert graph["42"]["inputs"]["ref_images.ref_image_1"] == ["102", 0]
+    assert graph["101"]["inputs"]["image"] == "one.png"
+    assert graph["102"]["inputs"]["image"] == "two.png"
 
 
 def test_r2v_rejects_invalid_or_too_many_images(client, app, settings):
